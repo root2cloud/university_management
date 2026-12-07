@@ -6,7 +6,7 @@
 
         <!-- ── FAB: hidden when chat is open ── -->
         <t t-if="!state.isOpen">
-        <button class="uni-ai-fab" t-on-click="toggleChat" title="AI Assistant">
+        <button class="uni-ai-fab" t-on-click="toggleChat" data-uni-tooltip="AI Assistant" data-uni-tip-pos="left">
             <svg viewBox="0 0 56 56" fill="none" xmlns="http://www.w3.org/2000/svg">
                 <defs>
                     <linearGradient id="sparkleGrad" x1="1" y1="1" x2="0" y2="0">
@@ -48,7 +48,7 @@
                         <div class="uni-ai-header__subtitle">All Journeys</div>
                     </div>
                     <div class="uni-ai-header__actions">
-                        <button class="uni-ai-icon-btn" t-on-click="closeChat" title="Minimise">
+                        <button class="uni-ai-icon-btn" t-on-click="closeChat" data-uni-tooltip="Minimise" data-uni-tip-pos="bottom">
                             <svg width="16" height="16" viewBox="0 0 24 24" fill="none">
                                 <!-- top-right arrow pointing ↙ inward -->
                                 <path d="M20 4L13 11M13 11H18M13 11V6" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>

@@ -3,39 +3,249 @@
    Enhanced with animations and interactive features
    ============================================================ */
 
+/* ------------------------------------------------------------
+   Custom HTML chart tooltip (replaces Chart.js's native canvas
+   tooltip). One element per chart, created on first hover, then
+   repositioned/repopulated and faded out - never recreated - so
+   it matches the dashboard's design system in every chart.
+   Built with DOM nodes (not innerHTML) so labels can't inject markup.
+   ------------------------------------------------------------ */
+function uniChartTooltip(tctx) {
+    const { chart, tooltip } = tctx;
+    const canvas = chart.canvas;
+    const wrapper = canvas && canvas.parentNode;
+    if (!wrapper) return;
+
+    let el = chart._uniTip;
+    if (!el) {
+        el = document.createElement('div');
+        el.className = 'uni-chart-tip';
+        if (getComputedStyle(wrapper).position === 'static') wrapper.style.position = 'relative';
+        wrapper.appendChild(el);
+        chart._uniTip = el;
+    }
+
+    if (tooltip.opacity === 0) {
+        el.style.opacity = 0;
+        return;
+    }
+
+    if (tooltip.body) {
+        const isLine = chart.config.type === 'line';
+        const pickColor = (i) => {
+            const lc = tooltip.labelColors[i] || {};
+            const dp = tooltip.dataPoints && tooltip.dataPoints[i];
+            const ok = (v) => typeof v === 'string' && v && v !== 'transparent' && !/rgba\(\s*0\s*,\s*0\s*,\s*0\s*,/.test(v);
+            const order = isLine
+                ? [lc.borderColor, lc.backgroundColor]
+                : [lc.backgroundColor, dp && dp.dataset && dp.dataset.hoverBackgroundColor, lc.borderColor];
+            return order.find(ok) || '#4F7CFF';
+        };
+
+        el.textContent = '';
+        const add = (cls, text, parent) => {
+            const n = document.createElement('div');
+            n.className = cls;
+            n.textContent = text;
+            (parent || el).appendChild(n);
+            return n;
+        };
+        (tooltip.title || []).forEach((t) => add('uni-chart-tip-title', t));
+        tooltip.body.forEach((b, i) => {
+            b.lines.forEach((line) => {
+                const row = document.createElement('div');
+                row.className = 'uni-chart-tip-row';
+                const dot = document.createElement('span');
+                dot.className = 'uni-chart-tip-dot';
+                dot.style.background = pickColor(i);
+                const val = document.createElement('span');
+                val.className = 'uni-chart-tip-value';
+                val.textContent = String(line).trim();
+                row.append(dot, val);
+                el.appendChild(row);
+            });
+        });
+        (tooltip.afterBody || []).forEach((t) => add('uni-chart-tip-extra', t));
+    }
+
+    // position above the hovered point; flip below when too close to the top
+    // edge and clamp horizontally so it never hangs outside the card
+    const left0 = canvas.offsetLeft + tooltip.caretX;
+    const top0 = canvas.offsetTop + tooltip.caretY;
+    el.style.opacity = 1;
+    const w = el.offsetWidth, h = el.offsetHeight;
+    const maxW = wrapper.clientWidth;
+    const half = w / 2 + 6;
+    const left = Math.max(half, Math.min(maxW - half, left0));
+    const below = tooltip.caretY < h + 20;
+    el.classList.toggle('below', below);
+    el.style.setProperty('--tip-arrow-x', (left0 - left) + 'px');
+    el.style.left = left + 'px';
+    el.style.top = top0 + 'px';
+}
+
+// Every chart gets the custom tooltip by default (also covers the IIC/NAAC charts)
+if (typeof Chart !== 'undefined') {
+    Chart.defaults.plugins.tooltip.enabled = false;
+    Chart.defaults.plugins.tooltip.external = uniChartTooltip;
+
+    const isDarkTheme = () => (typeof UniversityCharts !== 'undefined' && UniversityCharts.theme === 'dark');
+
+    Chart.register(
+        // remove the custom tooltip element together with its chart
+        { id: 'uniTipCleanup', afterDestroy(chart) { if (chart._uniTip) { chart._uniTip.remove(); chart._uniTip = null; } } },
+
+        // LINE charts: soft glow under the stroke, dashed crosshair on hover,
+        // and the hovered x label turned into a pill (same as the Aqua charts)
+        {
+            id: 'uniLineFX',
+            beforeDatasetDraw(chart, args) {
+                if (chart.config.type !== 'line') return;
+                const meta = chart.getDatasetMeta(args.index);
+                const color = (meta.dataset && meta.dataset.options && meta.dataset.options.borderColor) || '#4F7CFF';
+                const ctx = chart.ctx;
+                ctx.save();
+                if (typeof color === 'string' && color[0] === '#') {
+                    ctx.shadowColor = color + '55';
+                    ctx.shadowBlur = 12;
+                    ctx.shadowOffsetY = 5;
+                }
+            },
+            afterDatasetDraw(chart) {
+                if (chart.config.type !== 'line') return;
+                chart.ctx.restore();
+            },
+            afterDatasetsDraw(chart) {
+                if (chart.config.type !== 'line') return;
+                const active = chart.tooltip && chart.tooltip._active;
+                if (!active || !active.length) return;
+                const dark = isDarkTheme();
+                const { ctx, chartArea } = chart;
+                const x = active[0].element.x;
+                ctx.save();
+                ctx.beginPath();
+                ctx.setLineDash([4, 4]);
+                ctx.lineWidth = 1;
+                ctx.strokeStyle = dark ? '#3A3A3A' : '#CBD5E0';
+                ctx.moveTo(x, chartArea.top);
+                ctx.lineTo(x, chartArea.bottom);
+                ctx.stroke();
+                ctx.restore();
+
+                // active x-label bubble
+                const xScale = chart.scales && chart.scales.x;
+                const label = chart.data.labels && chart.data.labels[active[0].index];
+                if (!xScale || label === undefined || label === null) return;
+                const text = Array.isArray(label) ? label.join(' ') : String(label);
+                const size = (xScale.options.ticks.font && xScale.options.ticks.font.size) || 12;
+                const family = "'Inter', 'Segoe UI', Arial, sans-serif";
+                ctx.save();
+                ctx.font = '600 ' + size + 'px ' + family;
+                ctx.textAlign = 'center';
+                ctx.textBaseline = 'middle';
+                const tw = ctx.measureText(text).width;
+                const r = Math.max(size / 2 + 7, 14);
+                const bw = Math.max(tw + 18, r * 2);
+                const cy = xScale.top + (xScale.options.ticks.padding || 8) + r;
+                const rx = active[0].element.x - bw / 2, ry = cy - r, rh = r * 2;
+                ctx.fillStyle = dark ? '#000' : '#fff';           // blank the default tick text
+                ctx.fillRect(rx - 2, ry - 2, bw + 4, rh + 4);
+                ctx.beginPath();
+                ctx.moveTo(rx + r, ry);
+                ctx.arcTo(rx + bw, ry, rx + bw, ry + rh, r);
+                ctx.arcTo(rx + bw, ry + rh, rx, ry + rh, r);
+                ctx.arcTo(rx, ry + rh, rx, ry, r);
+                ctx.arcTo(rx, ry, rx + bw, ry, r);
+                ctx.closePath();
+                ctx.fillStyle = 'rgba(113,128,150,0.18)';
+                ctx.fill();
+                ctx.lineWidth = 1.25;
+                ctx.strokeStyle = 'rgba(113,128,150,0.55)';
+                ctx.stroke();
+                ctx.fillStyle = dark ? '#F5F5F5' : '#1A202C';
+                ctx.fillText(text, active[0].element.x, cy + 1);
+                ctx.restore();
+            },
+        },
+
+        // single-series VERTICAL bar charts: faint full-height track behind each bar
+        {
+            id: 'uniBarTrack',
+            beforeDatasetsDraw(chart) {
+                const cfg = chart.config;
+                if (cfg.type !== 'bar' || (chart.options && chart.options.indexAxis === 'y')) return;
+                if (chart.data.datasets.length !== 1) return;
+                const sc = chart.options && chart.options.scales;
+                if (sc && sc.x && sc.x.stacked) return;
+                const { ctx, chartArea } = chart;
+                const meta = chart.getDatasetMeta(0);
+                if (!chartArea || !meta || !meta.data) return;
+                ctx.save();
+                ctx.fillStyle = isDarkTheme() ? 'rgba(255,255,255,0.05)' : 'rgba(15,23,42,0.04)';
+                meta.data.forEach((bar) => {
+                    const w = bar.width;
+                    if (!w) return;
+                    const x = bar.x - w / 2, r = Math.min(10, w / 2);
+                    ctx.beginPath();
+                    if (ctx.roundRect) ctx.roundRect(x, chartArea.top, w, chartArea.bottom - chartArea.top, r); else ctx.rect(x, chartArea.top, w, chartArea.bottom - chartArea.top);
+                    ctx.fill();
+                });
+                ctx.restore();
+            },
+        }
+    );
+}
+
 const UniversityCharts = {
 
     instances: {},
 
     palette: {
-        blue:   '#3b82f6',
-        blueDark: '#2563eb',
-        green:  '#10b981',
-        greenDark: '#059669',
-        amber:  '#f59e0b',
-        amberDark: '#d97706',
-        red:    '#ef4444',
-        redDark: '#dc2626',
-        purple: '#8b5cf6',
-        purpleDark: '#7c3aed',
-        teal:   '#14b8a6',
-        tealDark: '#0d9488',
-        navy:   '#1e293b',
-        orange: '#f97316',
-        orangeDark: '#ea580c',
-        pink:   '#ec4899',
-        pinkDark: '#db2777',
-        indigo: '#6366f1',
-        indigoDark: '#4f46e5',
-        cyan:   '#06b6d4',
-        cyanDark: '#0891b2',
+        blue:   '#4F7CFF',
+        blueDark: '#3A63E0',
+        green:  '#16C48D',
+        greenDark: '#0EA574',
+        amber:  '#F5A623',
+        amberDark: '#D98A0B',
+        red:    '#F4476B',
+        redDark: '#D6325A',
+        purple: '#8B6CF6',
+        purpleDark: '#7451E6',
+        teal:   '#14B8A6',
+        tealDark: '#0D9488',
+        navy:   '#334155',
+        orange: '#FF7A45',
+        orangeDark: '#E9622B',
+        pink:   '#EC4899',
+        pinkDark: '#DB2777',
+        indigo: '#6366F1',
+        indigoDark: '#4F46E5',
+        cyan:   '#06B6D4',
+        cyanDark: '#0891B2',
     },
 
     multiColors: [
-        '#3b82f6', '#10b981', '#f59e0b', '#ef4444',
-        '#8b5cf6', '#14b8a6', '#f97316', '#1e293b',
-        '#ec4899', '#6366f1', '#06b6d4',
+        '#4F7CFF', '#16C48D', '#F5A623', '#F4476B',
+        '#8B6CF6', '#14B8A6', '#FF7A45', '#64748B',
+        '#EC4899', '#6366F1', '#06B6D4',
     ],
+
+    // true while redrawing for a theme switch: skip the entrance animation
+    instant: false,
+    _dur(ms) { return this.instant ? 0 : ms; },
+
+    // Active theme ('light' | 'dark'). Set by the dashboard before every render.
+    theme: 'light',
+
+    // Theme-dependent chart chrome (axis text, grid lines, slice borders, tooltip)
+    _c() {
+        const dark = this.theme === 'dark';
+        return dark
+            ? { text: '#9B9B9B', grid: '#242424', surface: '#000000',
+                tipBg: '#141414', tipText: '#F5F5F5', tipBorder: '#2A2A2A' }
+            : { text: '#64748b', grid: 'rgba(15,23,42,0.07)', surface: '#ffffff',
+                tipBg: 'rgba(11,18,32,0.96)', tipText: '#ffffff', tipBorder: 'rgba(255,255,255,0.0)' };
+    },
 
     // ─────────────────────────────────────────────────────────────
     // INTERNAL HELPERS
@@ -67,23 +277,80 @@ const UniversityCharts = {
         }
     },
 
+    // Single-hue vertical fade used by the refined bar charts
+    _barFill(chart, base) {
+        const { ctx, chartArea } = chart;
+        if (!chartArea) return base;
+        const g = ctx.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+        g.addColorStop(0, base);
+        g.addColorStop(1, base + '80');
+        return g;
+    },
+
+    // Wrap a long label into short lines so axis labels stay horizontal
+    _wrapLabel(text, max = 14) {
+        const words = String(text || '').split(' ');
+        const lines = [];
+        let cur = '';
+        words.forEach(w => {
+            if ((cur + ' ' + w).trim().length > max && cur) { lines.push(cur); cur = w; }
+            else { cur = (cur + ' ' + w).trim(); }
+        });
+        if (cur) lines.push(cur);
+        return lines.length > 3 ? [...lines.slice(0, 2), lines.slice(2).join(' ').slice(0, max - 1) + '…'] : lines;
+    },
+
+    // Soft fade under a line: strong near the stroke, transparent at the bottom
+    _areaFill(chart, hex) {
+        const { ctx, chartArea } = chart;
+        if (!chartArea) return hex + '26';
+        const g = ctx.createLinearGradient(0, chartArea.top, 0, chartArea.bottom);
+        g.addColorStop(0, hex + '4D');
+        g.addColorStop(1, hex + '02');
+        return g;
+    },
+
     _initDefaults() {
         if (typeof Chart === 'undefined') {
             console.warn('[UniversityCharts] Chart.js not loaded yet.');
             return false;
         }
         Chart.defaults.font.family = "'Inter', 'Segoe UI', 'Roboto', Arial, sans-serif";
-        Chart.defaults.color = '#64748b';
+        Chart.defaults.color = this._c().text;
         Chart.defaults.plugins.legend.labels.boxWidth = 12;
         Chart.defaults.plugins.legend.labels.padding = 12;
         Chart.defaults.plugins.legend.labels.font = { size: 12, weight: '500' };
-        Chart.defaults.plugins.tooltip.backgroundColor = 'rgba(30,41,59,0.95)';
-        Chart.defaults.plugins.tooltip.padding = 12;
-        Chart.defaults.plugins.tooltip.cornerRadius = 8;
+        Chart.defaults.plugins.tooltip.backgroundColor = this._c().tipBg;
+        Chart.defaults.plugins.tooltip.titleColor = this._c().tipText;
+        Chart.defaults.plugins.tooltip.bodyColor = this._c().tipText;
+        Chart.defaults.plugins.tooltip.borderColor = this._c().tipBorder;
+        Chart.defaults.plugins.tooltip.borderWidth = 1;
+        Chart.defaults.plugins.tooltip.padding = 14;
+        Chart.defaults.plugins.tooltip.cornerRadius = 12;
         Chart.defaults.plugins.tooltip.titleFont = { size: 13, weight: '600' };
         Chart.defaults.plugins.tooltip.bodyFont  = { size: 12 };
         Chart.defaults.plugins.tooltip.boxPadding = 4;
         Chart.defaults.plugins.tooltip.usePointStyle = true;
+        Chart.defaults.plugins.tooltip.enabled = false;
+        Chart.defaults.plugins.tooltip.external = uniChartTooltip;
+        // ── modern look shared by every chart ──
+        const cc = this._c();
+        Chart.defaults.scale.border.display = false;           // no axis lines
+        Chart.defaults.scale.border.dash = [4, 4];             // dashed grid lines
+        Chart.defaults.scale.grid.color = cc.grid;
+        Chart.defaults.scale.grid.tickLength = 0;
+        Chart.defaults.scale.ticks.padding = 8;
+        Chart.defaults.scale.ticks.font = { size: 11.5, weight: '500' };
+        Chart.defaults.interaction = { mode: 'index', intersect: false };
+        Chart.defaults.plugins.legend.labels.usePointStyle = true;
+        Chart.defaults.plugins.legend.labels.pointStyle = 'circle';
+        Chart.defaults.plugins.legend.labels.boxWidth = 8;
+        Chart.defaults.plugins.legend.labels.boxHeight = 8;
+        Chart.defaults.plugins.legend.labels.padding = 16;
+        Chart.defaults.elements.bar.borderSkipped = false;
+        Chart.defaults.elements.arc.borderRadius = 6;          // softly rounded doughnut slices
+        Chart.defaults.elements.arc.hoverOffset = 10;
+        Chart.defaults.elements.point.hoverBorderWidth = 2;
         Chart.defaults.responsive = true;
         Chart.defaults.maintainAspectRatio = false;
         return true;
@@ -92,8 +359,8 @@ const UniversityCharts = {
     // ─────────────────────────────────────────────────────────────
     // 1. MONTHLY FEE COLLECTION TREND (Bar with animation)
     // ─────────────────────────────────────────────────────────────
-    renderFeeTrend(feeMonthly, onDrillDown) {
-        const id = 'uni-fee-trend-chart';
+    renderFeeTrend(feeMonthly, onDrillDown, canvasId) {
+        const id = canvasId || 'uni-fee-trend-chart';
         const canvas = this._canvas(id);
         if (!canvas || !feeMonthly.length) return;
 
@@ -104,31 +371,32 @@ const UniversityCharts = {
         const values = feeMonthly.map(m => m.value);
 
         this.instances[id] = new Chart(ctx, {
-            type: 'bar',
+            type: 'line',
             data: {
                 labels,
                 datasets: [{
                     label: 'Fee Collection',
                     data: values,
-                    backgroundColor: (context) => {
-                        const chart = context.chart;
-                        const {ctx, chartArea} = chart;
-                        if (!chartArea) return this.palette.green;
-                        return this._gradient(ctx, this.palette.green, this.palette.teal);
-                    },
-                    borderColor: this.palette.greenDark,
-                    borderWidth: 0,
-                    borderRadius: 8,
-                    barPercentage: 0.7,
-                    categoryPercentage: 0.8,
+                    borderColor: this.palette.green,
+                    backgroundColor: (context) => this._areaFill(context.chart, this.palette.green),
+                    fill: true,
+                    borderWidth: 2.75,
+                    cubicInterpolationMode: 'monotone',   // smooth, never dips below zero
+                    pointRadius: 0,
+                    pointHoverRadius: 6,
+                    pointHitRadius: 18,
+                    pointHoverBackgroundColor: this.palette.green,
+                    pointHoverBorderColor: '#fff',
+                    pointHoverBorderWidth: 2.5,
                 }]
             },
             options: {
+                layout: { padding: { top: 14, right: 6 } },
                 responsive: true,
                 maintainAspectRatio: false,
                 animation: {
-                    duration: 2000,
-                    easing: 'easeInOutQuart',
+                    duration: this._dur(1300),
+                    easing: 'easeOutQuart',
                 },
                 plugins: {
                     legend: { display: false },
@@ -149,7 +417,8 @@ const UniversityCharts = {
                 scales: {
                     y: {
                         beginAtZero: true,
-                        grid: { color: '#e2e8f0', drawBorder: false },
+                        suggestedMax: (Math.max(0, ...values) || 1) * 1.35,
+                        grid: { color: this._c().grid, drawBorder: false },
                         ticks: {
                             callback: (value) => {
                                 if (value >= 10000000) return '₹' + (value/10000000).toFixed(1) + 'Cr';
@@ -198,24 +467,22 @@ const UniversityCharts = {
                 datasets: [{
                     label: 'Student Registrations',
                     data: semData.map(s => s.value),
-                    backgroundColor: (context) => {
-                        const chart = context.chart;
-                        const {ctx, chartArea} = chart;
-                        if (!chartArea) return this.palette.blue;
-                        return this._gradient(ctx, this.palette.blue, this.palette.indigo);
-                    },
-                    borderColor: this.palette.blueDark,
+                    backgroundColor: (context) => this._barFill(context.chart, this.palette.blue),
+                    hoverBackgroundColor: this.palette.blueDark,
                     borderWidth: 0,
-                    borderRadius: 8,
-                    barPercentage: 0.7,
+                    borderRadius: { topLeft: 10, topRight: 10, bottomLeft: 0, bottomRight: 0 },
+                    borderSkipped: false,
+                    maxBarThickness: 44,
+                    barPercentage: 0.6,
+                    categoryPercentage: 0.8,
                 }]
             },
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
                 animation: {
-                    duration: 2000,
-                    easing: 'easeInOutQuart',
+                    duration: this._dur(1300),
+                    easing: 'easeOutQuart',
                 },
                 plugins: {
                     legend: { display: false },
@@ -232,10 +499,11 @@ const UniversityCharts = {
                 scales: {
                     y: {
                         beginAtZero: true,
-                        grid: { color: '#e2e8f0' },
-                        ticks: { stepSize: 1 }
+                        grid: { color: this._c().grid },
+                        border: { display: false, dash: [4, 4] },
+                        ticks: { stepSize: 1, padding: 8 }
                     },
-                    x: { grid: { display: false } }
+                    x: { grid: { display: false }, border: { display: false }, ticks: { padding: 6, font: { weight: '500' } } }
                 },
                 onClick: (event, elements) => {
                     if (elements.length > 0 && onDrillDown) {
@@ -275,7 +543,7 @@ const UniversityCharts = {
                     data: deptStats.map(d => d.students),
                     backgroundColor: this.multiColors.slice(0, deptStats.length),
                     borderWidth: 3,
-                    borderColor: '#ffffff',
+                    borderColor: this._c().surface,
                     hoverOffset: 15,
                     spacing: 4,
                 }]
@@ -283,17 +551,18 @@ const UniversityCharts = {
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
+                layout: { padding: { top: 30, bottom: 30, left: 26, right: 6 } },
                 cutout: '65%',
                 animation: {
                     animateRotate: true,
                     animateScale: true,
-                    duration: 2000,
-                    easing: 'easeInOutQuart',
+                    duration: this._dur(1300),
+                    easing: 'easeOutQuart',
                 },
                 plugins: {
                     legend: {
                         position: 'right',
-                        labels: {
+                        labels: { color: this._c().text,
                             padding: 16,
                             usePointStyle: true,
                             pointStyle: 'circle',
@@ -303,9 +572,10 @@ const UniversityCharts = {
                                 return data.labels.map((label, i) => ({
                                     text: `${label} (${data.datasets[0].data[i]})`,
                                     fillStyle: data.datasets[0].backgroundColor[i],
-                                    strokeStyle: '#fff',
+                                    strokeStyle: UniversityCharts._c().surface,
                                     lineWidth: 2,
                                     hidden: false,
+                                    fontColor: UniversityCharts._c().text,
                                     index: i,
                                     pointStyle: 'circle',
                                 }));
@@ -381,7 +651,7 @@ const UniversityCharts = {
                 indexAxis: 'y',
                 responsive: true,
                 maintainAspectRatio: false,
-                animation: { duration: 2000, easing: 'easeInOutQuart' },
+                animation: { duration: this._dur(1300), easing: 'easeOutQuart' },
                 plugins: {
                     legend: { display: false },
                     tooltip: {
@@ -392,7 +662,7 @@ const UniversityCharts = {
                 },
                 scales: {
                     x: {
-                        beginAtZero: true, max: 100, grid: { color: '#e2e8f0' },
+                        beginAtZero: true, max: 100, grid: { color: this._c().grid },
                         ticks: { callback: (v) => v + '%', stepSize: 20 }
                     },
                     y: { grid: { display: false }, ticks: { font: { weight: '600' } } }
@@ -429,7 +699,7 @@ const UniversityCharts = {
                     data: programDist.map(p => p.count),
                     backgroundColor: this.multiColors.slice(0, programDist.length),
                     borderWidth: 3,
-                    borderColor: '#ffffff',
+                    borderColor: this._c().surface,
                     hoverOffset: 15,
                 }]
             },
@@ -439,12 +709,12 @@ const UniversityCharts = {
                 animation: {
                     animateRotate: true,
                     animateScale: true,
-                    duration: 2000,
+                    duration: this._dur(1300),
                 },
                 plugins: {
                     legend: {
                         position: 'bottom',
-                        labels: {
+                        labels: { color: this._c().text,
                             padding: 16,
                             usePointStyle: true,
                             pointStyle: 'circle',
@@ -508,7 +778,7 @@ const UniversityCharts = {
                     data: [present, onLeave, absent],
                     backgroundColor: [this.palette.green, this.palette.amber, this.palette.red],
                     borderWidth: 3,
-                    borderColor: '#ffffff',
+                    borderColor: this._c().surface,
                     hoverOffset: 10,
                 }]
             },
@@ -519,12 +789,12 @@ const UniversityCharts = {
                 animation: {
                     animateRotate: true,
                     animateScale: true,
-                    duration: 2000,
+                    duration: this._dur(1300),
                 },
                 plugins: {
                     legend: {
                         position: 'bottom',
-                        labels: {
+                        labels: { color: this._c().text,
                             padding: 16,
                             usePointStyle: true,
                             pointStyle: 'circle',
@@ -575,7 +845,7 @@ const UniversityCharts = {
                     data: [occupied, vacant],
                     backgroundColor: [this.palette.teal, this.palette.navy + '20'],
                     borderWidth: 3,
-                    borderColor: '#ffffff',
+                    borderColor: this._c().surface,
                     hoverOffset: 10,
                 }]
             },
@@ -583,11 +853,11 @@ const UniversityCharts = {
                 responsive: true,
                 maintainAspectRatio: false,
                 cutout: '70%',
-                animation: { animateRotate: true, animateScale: true, duration: 2000 },
+                animation: { animateRotate: true, animateScale: true, duration: this._dur(1300) },
                 plugins: {
                     legend: {
                         position: 'bottom',
-                        labels: { padding: 16, usePointStyle: true, pointStyle: 'circle' },
+                        labels: { color: this._c().text, padding: 16, usePointStyle: true, pointStyle: 'circle' },
                         onClick: (e, legendItem) => {
                             if (onDrillDown) onDrillDown(sliceKeys[legendItem.index], legendItem.text);
                         }
@@ -645,7 +915,7 @@ const UniversityCharts = {
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                animation: { duration: 2000, easing: 'easeInOutQuart' },
+                animation: { duration: this._dur(1300), easing: 'easeOutQuart' },
                 plugins: {
                     legend: { display: false },
                     tooltip: {
@@ -655,7 +925,7 @@ const UniversityCharts = {
                     }
                 },
                 scales: {
-                    y: { beginAtZero: true, grid: { color: '#e2e8f0' }, ticks: { stepSize: 1 } },
+                    y: { beginAtZero: true, grid: { color: this._c().grid }, ticks: { stepSize: 1 } },
                     x: { grid: { display: false } }
                 },
                 onClick: (event, elements) => {
@@ -684,17 +954,16 @@ const UniversityCharts = {
         this.instances[id] = new Chart(ctx, {
             type: 'bar',
             data: {
-                labels: deptStats.map(d => d.name),
+                labels: deptStats.map(d => this._wrapLabel(d.name)),
                 datasets: [{
                     label: 'Avg CGPA',
                     data: deptStats.map(d => d.avg_cgpa || 0),
-                    backgroundColor: (context) => {
-                        const chart = context.chart;
-                        const { ctx, chartArea } = chart;
-                        if (!chartArea) return this.palette.indigo;
-                        return this._gradient(ctx, this.palette.indigo, this.palette.purple);
-                    },
-                    borderRadius: 8,
+                    backgroundColor: (context) => this._barFill(context.chart, this.palette.teal),
+                    hoverBackgroundColor: this.palette.tealDark,
+                    borderWidth: 0,
+                    borderRadius: { topLeft: 10, topRight: 10, bottomLeft: 0, bottomRight: 0 },
+                    borderSkipped: false,
+                    maxBarThickness: 44,
                     barPercentage: 0.6,
                     categoryPercentage: 0.8,
                 }]
@@ -702,19 +971,24 @@ const UniversityCharts = {
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                animation: { duration: 2000, easing: 'easeInOutQuart' },
+                animation: { duration: this._dur(1300), easing: 'easeOutQuart' },
                 plugins: {
                     legend: { display: false },
-                    tooltip: { callbacks: { label: (c) => `Avg CGPA: ${c.parsed.y.toFixed(1)}${onDrillDown ? ' — click to view students' : ''}` } }
+                    tooltip: { callbacks: {
+                        title: (items) => deptStats[items[0].dataIndex].name,
+                        label: (c) => `Avg CGPA: ${c.parsed.y.toFixed(1)}${onDrillDown ? ' — click to view students' : ''}`
+                    } }
                 },
                 scales: {
                     y: {
                         beginAtZero: true,
                         max: 10,
-                        grid: { color: '#e2e8f0' },
-                        ticks: { stepSize: 2 }
+                        grid: { color: this._c().grid },
+                        border: { display: false, dash: [4, 4] },
+                        ticks: { stepSize: 2, padding: 8 }
                     },
-                    x: { grid: { display: false }, ticks: { font: { weight: '600' } } }
+                    x: { grid: { display: false }, border: { display: false },
+                         ticks: { padding: 6, maxRotation: 0, minRotation: 0, autoSkip: false, font: { size: 11, weight: '500' } } }
                 },
                 onClick: (event, elements) => {
                     if (elements.length > 0 && onDrillDown) {
@@ -755,7 +1029,7 @@ const UniversityCharts = {
                     data: values,
                     backgroundColor: this.multiColors.slice(0, labels.length),
                     borderWidth: 3,
-                    borderColor: '#ffffff',
+                    borderColor: this._c().surface,
                     hoverOffset: 10,
                 }]
             },
@@ -763,11 +1037,11 @@ const UniversityCharts = {
                 responsive: true,
                 maintainAspectRatio: false,
                 cutout: '65%',
-                animation: { animateRotate: true, animateScale: true, duration: 2000 },
+                animation: { animateRotate: true, animateScale: true, duration: this._dur(1300) },
                 plugins: {
                     legend: {
                         position: 'bottom',
-                        labels: {
+                        labels: { color: this._c().text,
                             padding: 14,
                             usePointStyle: true,
                             pointStyle: 'circle',
@@ -775,9 +1049,10 @@ const UniversityCharts = {
                                 return chart.data.labels.map((label, i) => ({
                                     text: `${label} (${chart.data.datasets[0].data[i]})`,
                                     fillStyle: chart.data.datasets[0].backgroundColor[i],
-                                    strokeStyle: '#fff',
+                                    strokeStyle: UniversityCharts._c().surface,
                                     lineWidth: 2,
                                     hidden: false,
+                                    fontColor: UniversityCharts._c().text,
                                     index: i,
                                     pointStyle: 'circle',
                                 }));
@@ -838,13 +1113,13 @@ const UniversityCharts = {
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                animation: { duration: 2000, easing: 'easeInOutQuart' },
+                animation: { duration: this._dur(1300), easing: 'easeOutQuart' },
                 plugins: {
                     legend: { display: false },
                     tooltip: { callbacks: { label: (c) => `${c.parsed.y} rooms${onDrillDown ? ' — click to view' : ''}` } }
                 },
                 scales: {
-                    y: { beginAtZero: true, grid: { color: '#e2e8f0' }, ticks: { stepSize: 1 } },
+                    y: { beginAtZero: true, grid: { color: this._c().grid }, ticks: { stepSize: 1 } },
                     x: { grid: { display: false } }
                 },
                 onClick: (event, elements) => {
@@ -884,7 +1159,7 @@ const UniversityCharts = {
                     data: values,
                     backgroundColor: [this.palette.red, this.palette.amber, this.palette.green, this.palette.blue, this.palette.teal],
                     borderWidth: 3,
-                    borderColor: '#ffffff',
+                    borderColor: this._c().surface,
                     hoverOffset: 10,
                 }]
             },
@@ -892,11 +1167,11 @@ const UniversityCharts = {
                 responsive: true,
                 maintainAspectRatio: false,
                 cutout: '65%',
-                animation: { animateRotate: true, animateScale: true, duration: 2000 },
+                animation: { animateRotate: true, animateScale: true, duration: this._dur(1300) },
                 plugins: {
                     legend: {
                         position: 'bottom',
-                        labels: {
+                        labels: { color: this._c().text,
                             padding: 14,
                             usePointStyle: true,
                             pointStyle: 'circle',
@@ -904,9 +1179,10 @@ const UniversityCharts = {
                                 return chart.data.labels.map((label, i) => ({
                                     text: `${label} (${chart.data.datasets[0].data[i]})`,
                                     fillStyle: chart.data.datasets[0].backgroundColor[i],
-                                    strokeStyle: '#fff',
+                                    strokeStyle: UniversityCharts._c().surface,
                                     lineWidth: 2,
                                     hidden: false,
+                                    fontColor: UniversityCharts._c().text,
                                     index: i,
                                     pointStyle: 'circle',
                                 }));
@@ -955,7 +1231,7 @@ const UniversityCharts = {
                     data: [available, issued, overdue],
                     backgroundColor: [this.palette.green, this.palette.blue, this.palette.red],
                     borderWidth: 3,
-                    borderColor: '#ffffff',
+                    borderColor: this._c().surface,
                     hoverOffset: 12,
                 }]
             },
@@ -963,11 +1239,11 @@ const UniversityCharts = {
                 responsive: true,
                 maintainAspectRatio: false,
                 cutout: '65%',
-                animation: { animateRotate: true, animateScale: true, duration: 2000 },
+                animation: { animateRotate: true, animateScale: true, duration: this._dur(1300) },
                 plugins: {
                     legend: {
                         position: 'bottom',
-                        labels: {
+                        labels: { color: this._c().text,
                             padding: 14,
                             usePointStyle: true,
                             pointStyle: 'circle',
@@ -976,9 +1252,10 @@ const UniversityCharts = {
                                 return d.labels.map((label, i) => ({
                                     text: `${label} (${d.datasets[0].data[i]})`,
                                     fillStyle: d.datasets[0].backgroundColor[i],
-                                    strokeStyle: '#fff',
+                                    strokeStyle: UniversityCharts._c().surface,
                                     lineWidth: 2,
                                     hidden: false,
+                                    fontColor: UniversityCharts._c().text,
                                     index: i,
                                     pointStyle: 'circle',
                                 }));
@@ -1027,7 +1304,7 @@ const UniversityCharts = {
                     data: [placed, notPlaced],
                     backgroundColor: [this.palette.green, this.palette.navy + '30'],
                     borderWidth: 3,
-                    borderColor: '#ffffff',
+                    borderColor: this._c().surface,
                     hoverOffset: 12,
                 }]
             },
@@ -1035,11 +1312,11 @@ const UniversityCharts = {
                 responsive: true,
                 maintainAspectRatio: false,
                 cutout: '70%',
-                animation: { animateRotate: true, animateScale: true, duration: 2000 },
+                animation: { animateRotate: true, animateScale: true, duration: this._dur(1300) },
                 plugins: {
                     legend: {
                         position: 'bottom',
-                        labels: { padding: 14, usePointStyle: true, pointStyle: 'circle' },
+                        labels: { color: this._c().text, padding: 14, usePointStyle: true, pointStyle: 'circle' },
                         onClick: (e, legendItem) => {
                             if (onDrillDown) onDrillDown(null, null, sliceKeys[legendItem.index]);
                         }
@@ -1105,16 +1382,16 @@ const UniversityCharts = {
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                animation: { duration: 2000, easing: 'easeInOutQuart' },
+                animation: { duration: this._dur(1300), easing: 'easeOutQuart' },
                 plugins: {
                     legend: {
                         position: 'bottom',
-                        labels: { padding: 14, usePointStyle: true, pointStyle: 'circle' }
+                        labels: { color: this._c().text, padding: 14, usePointStyle: true, pointStyle: 'circle' }
                     },
                     tooltip: { callbacks: { label: (c) => ` ${c.dataset.label}: ${c.parsed.y} students${onDrillDown ? ' — click to view' : ''}` } }
                 },
                 scales: {
-                    y: { beginAtZero: true, stacked: true, grid: { color: '#e2e8f0' }, ticks: { stepSize: 1 } },
+                    y: { beginAtZero: true, stacked: true, grid: { color: this._c().grid }, ticks: { stepSize: 1 } },
                     x: { stacked: true, grid: { display: false }, ticks: { font: { weight: '600' } } }
                 },
                 onClick: (event, elements) => {
@@ -1171,7 +1448,7 @@ const UniversityCharts = {
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                animation: { duration: 2000, easing: 'easeInOutQuart' },
+                animation: { duration: this._dur(1300), easing: 'easeOutQuart' },
                 plugins: {
                     legend: { display: false },
                     tooltip: {
@@ -1183,7 +1460,7 @@ const UniversityCharts = {
                 scales: {
                     y: {
                         beginAtZero: true,
-                        grid: { color: '#e2e8f0' },
+                        grid: { color: this._c().grid },
                         ticks: { stepSize: 1 }
                     },
                     x: { grid: { display: false } }
@@ -1236,7 +1513,7 @@ const UniversityCharts = {
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                animation: { duration: 2000, easing: 'easeInOutQuart' },
+                animation: { duration: this._dur(1300), easing: 'easeOutQuart' },
                 plugins: {
                     legend: { display: false },
                     tooltip: {
@@ -1246,7 +1523,7 @@ const UniversityCharts = {
                     }
                 },
                 scales: {
-                    y: { beginAtZero: true, grid: { color: '#e2e8f0' }, ticks: { stepSize: 1 } },
+                    y: { beginAtZero: true, grid: { color: this._c().grid }, ticks: { stepSize: 1 } },
                     x: { grid: { display: false } }
                 },
                 onClick: (event, elements) => {
@@ -1286,27 +1563,28 @@ const UniversityCharts = {
                         this.palette.orange, this.palette.indigo,
                     ],
                     borderWidth: 2,
-                    borderColor: '#fff',
+                    borderColor: this._c().surface,
                     hoverOffset: 8,
                 }],
             },
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                animation: { duration: 1500, easing: 'easeInOutQuart' },
+                animation: { duration: this._dur(1100), easing: 'easeOutQuart' },
                 plugins: {
                     legend: {
                         position: 'bottom',
-                        labels: {
+                        labels: { color: this._c().text,
                             padding: 16,
                             usePointStyle: true,
                             generateLabels(chart) {
                                 return chart.data.labels.map((label, i) => ({
                                     text: `${label} (${chart.data.datasets[0].data[i]})`,
                                     fillStyle: chart.data.datasets[0].backgroundColor[i],
-                                    strokeStyle: '#fff',
+                                    strokeStyle: UniversityCharts._c().surface,
                                     lineWidth: 2,
                                     hidden: false,
+                                    fontColor: UniversityCharts._c().text,
                                     index: i,
                                     pointStyle: 'circle',
                                 }));
@@ -1361,14 +1639,14 @@ const UniversityCharts = {
             options: {
                 responsive: true,
                 maintainAspectRatio: false,
-                animation: { duration: 1500, easing: 'easeInOutQuart' },
+                animation: { duration: this._dur(1100), easing: 'easeOutQuart' },
                 plugins: {
                     legend: { display: false },
                     tooltip: { callbacks: { label: (c) => `${c.parsed.y} assets${onDrillDown ? ' — click to view' : ''}` } }
                 },
                 scales: {
                     y: { beginAtZero: true, ticks: { stepSize: 1 },
-                         grid: { color: 'rgba(0,0,0,0.05)' } },
+                         grid: { color: this._c().grid } },
                     x: { grid: { display: false } },
                 },
                 onClick: (event, elements) => {
